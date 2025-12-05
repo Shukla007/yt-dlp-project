@@ -1,0 +1,1170 @@
+import React, { useState, useEffect, useRef } from 'react'
+
+export default function App() {
+  const [url, setUrl] = useState('')
+  const [format, setFormat] = useState('best')
+  const [downloading, setDownloading] = useState(false)
+  const [progress, setProgress] = useState(0)
+  const [error, setError] = useState('')
+  const [preview, setPreview] = useState(null)
+  const [loadingPreview, setLoadingPreview] = useState(false)
+  const [playlistInfo, setPlaylistInfo] = useState(null)
+  const [loadingPlaylist, setLoadingPlaylist] = useState(false)
+  const [downloadLogs, setDownloadLogs] = useState([])
+  const [showLogs, setShowLogs] = useState(false)
+  const [currentDownloadId, setCurrentDownloadId] = useState(null)
+  const eventSourceRef = useRef(null)
+  const logsEndRef = useRef(null)
+  const lastUrlRef = useRef('')
+  const previewCacheRef = useRef(null)
+  const playlistCacheRef = useRef(null)
+
+  useEffect(() => {
+    // If URL hasn't changed and we have cached data, keep it visible
+    if (url === lastUrlRef.current && url.length >= 10) {
+      // Don't change anything - keep current preview/playlist visible
+      return
+    }
+
+    if (!url || url.length < 10) {
+      setPreview(null)
+      setPlaylistInfo(null)
+      setLoadingPreview(false)
+      setLoadingPlaylist(false)
+      previewCacheRef.current = null
+      playlistCacheRef.current = null
+      lastUrlRef.current = ''
+      return
+    }
+
+    // Only fetch if URL actually changed
+    if (url === lastUrlRef.current) {
+      return
+    }
+
+    let cancelled = false
+    
+    const timer = setTimeout(async () => {
+      if (cancelled) return
+      
+      setLoadingPreview(true)
+      setLoadingPlaylist(true)
+      setError('')
+      
+      try {
+        // Check if it's a YouTube playlist
+        const isYouTubePlaylist = url.includes('youtube.com') && (url.includes('playlist') || url.includes('list='))
+        
+        if (isYouTubePlaylist) {
+          // Fetch playlist info
+          const playlistResp = await fetch('http://localhost:5000/playlist', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url })
+          })
+          
+          if (cancelled) return
+          
+          const playlistData = await playlistResp.json()
+          if (playlistResp.ok && playlistData.playlist) {
+            if (!cancelled) {
+              setPlaylistInfo(playlistData)
+              setPreview(null)
+              setLoadingPlaylist(false)
+              setLoadingPreview(false)
+              playlistCacheRef.current = playlistData
+              previewCacheRef.current = null
+              lastUrlRef.current = url
+            }
+            return
+          }
+        }
+        
+        if (cancelled) return
+        
+        // Otherwise fetch single video metadata (not a playlist)
+        const resp = await fetch('http://localhost:5000/metadata', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ url })
+        })
+        
+        if (cancelled) return
+        
+        const data = await resp.json()
+        if (resp.ok && data) {
+          if (!cancelled) {
+            setPreview(data)
+            setPlaylistInfo(null)
+            setLoadingPreview(false)
+            setLoadingPlaylist(false)
+            previewCacheRef.current = data
+            playlistCacheRef.current = null
+            lastUrlRef.current = url
+          }
+        } else {
+          if (!cancelled) {
+            setPreview(null)
+            setPlaylistInfo(null)
+            setLoadingPreview(false)
+            setLoadingPlaylist(false)
+            previewCacheRef.current = null
+            playlistCacheRef.current = null
+          }
+        }
+      } catch {
+        if (!cancelled) {
+          setPreview(null)
+          setPlaylistInfo(null)
+          previewCacheRef.current = null
+          playlistCacheRef.current = null
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingPreview(false)
+          setLoadingPlaylist(false)
+        }
+      }
+    }, 800)
+
+    return () => {
+      cancelled = true
+      clearTimeout(timer)
+    }
+  }, [url])
+
+  // Auto-scroll logs within container only
+  useEffect(() => {
+    if (logsEndRef.current && showLogs) {
+      // Scroll within the container, not the whole page
+      logsEndRef.current.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'nearest' })
+    }
+  }, [downloadLogs, showLogs])
+
+  const getPlatformIcon = (platform) => {
+    if (!platform) return '🎬'
+    const p = platform.toLowerCase()
+    if (p.includes('youtube')) return '▶️'
+    if (p.includes('instagram') || p.includes('insta')) return '📷'
+    if (p.includes('twitter') || p.includes('x.com')) return '🐦'
+    if (p.includes('facebook') || p.includes('fb')) return '👥'
+    if (p.includes('tiktok')) return '🎵'
+    if (p.includes('vimeo')) return '🎬'
+    if (p.includes('twitch')) return '🎮'
+    if (p.includes('reddit')) return '🔴'
+    return '📹'
+  }
+
+  const formatViews = (count) => {
+    if (!count) return null
+    if (count >= 1000000) return `${(count / 1000000).toFixed(1)}M views`
+    if (count >= 1000) return `${(count / 1000).toFixed(1)}K views`
+    return `${count} views`
+  }
+
+  const handleStopDownload = async () => {
+    if (currentDownloadId) {
+      try {
+        const response = await fetch('http://localhost:5000/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ downloadId: currentDownloadId })
+        })
+        
+        if (eventSourceRef.current) {
+          eventSourceRef.current.close()
+          eventSourceRef.current = null
+        }
+        
+        const data = await response.json()
+        setDownloadLogs(prev => [...prev, '🛑 Download cancelled by user'])
+        
+        // Check if it was a playlist
+        const isPlaylist = url.includes('youtube.com') && (url.includes('playlist') || url.includes('list='))
+        if (isPlaylist) {
+          setDownloadLogs(prev => [...prev, '⚠️ All playlist downloads stopped'])
+        }
+        
+        setDownloading(false)
+        setProgress(0)
+        setCurrentDownloadId(null)
+        
+        console.log('Cancel response:', data)
+      } catch (err) {
+        setError('Failed to cancel download: ' + err.message)
+      }
+    }
+  }
+
+  const handleDownload = async () => {
+    if (!url) return setError('Please enter a URL')
+    setError('')
+    setDownloading(true)
+    setProgress(0)
+    setDownloadLogs([])
+    setShowLogs(true)
+
+    const downloadId = `dl-${Date.now()}`
+    setCurrentDownloadId(downloadId)
+
+    // Auto-detect if it's a YouTube playlist
+    const isPlaylist = url.includes('youtube.com') && (url.includes('playlist') || url.includes('list='))
+
+    try {
+      // Use fetch with POST for streaming
+      const response = await fetch('http://localhost:5000/download-stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url, format, downloadPlaylist: isPlaylist, downloadId })
+      })
+
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+
+        const chunk = decoder.decode(value)
+        const lines = chunk.split('\n')
+
+        for (const line of lines) {
+          if (line.startsWith('data: ')) {
+            try {
+              const data = JSON.parse(line.slice(6))
+
+              if (data.type === 'log') {
+                setDownloadLogs(prev => [...prev, data.message])
+              } else if (data.type === 'progress') {
+                setProgress(Math.round(data.percent))
+              } else if (data.type === 'complete') {
+                // Download the file
+                const fileUrl = data.file
+                const fileResponse = await fetch(`http://localhost:5000${fileUrl}`)
+
+                if (!fileResponse.ok) throw new Error('Failed to fetch file')
+
+                const contentLength = fileResponse.headers.get('Content-Length')
+                const total = parseInt(contentLength, 10)
+                const fileReader = fileResponse.body.getReader()
+                const chunks = []
+                let received = 0
+
+                while (true) {
+                  const { done, value } = await fileReader.read()
+                  if (done) break
+                  chunks.push(value)
+                  received += value.length
+                  if (total) {
+                    setProgress(Math.round((received / total) * 100))
+                  }
+                }
+
+                const blob = new Blob(chunks)
+                const blobUrl = URL.createObjectURL(blob)
+
+                let filename = 'download'
+                const pathParts = fileUrl.split('/')
+                if (pathParts.length > 0) {
+                  filename = decodeURIComponent(pathParts[pathParts.length - 1])
+                }
+
+                const contentDisposition = fileResponse.headers.get('Content-Disposition')
+                if (contentDisposition) {
+                  const filenameMatch = contentDisposition.match(/filename="?([^"]+)"?/)
+                  if (filenameMatch) filename = filenameMatch[1]
+                }
+
+                const a = document.createElement('a')
+                a.href = blobUrl
+                a.download = filename
+                document.body.appendChild(a)
+                a.click()
+                document.body.removeChild(a)
+                URL.revokeObjectURL(blobUrl)
+
+                setProgress(100)
+                setDownloadLogs(prev => [...prev, '✅ File downloaded successfully!'])
+              } else if (data.type === 'error') {
+                throw new Error(data.error)
+              }
+            } catch {
+              // Ignore parse errors for incomplete chunks
+            }
+          }
+        }
+      }
+
+      setCurrentDownloadId(null)
+    } catch (err) {
+      setError(err.message || 'Download failed')
+    } finally {
+      setDownloading(false)
+    }
+  }
+
+  return (
+    <div style={{ 
+      minHeight: '100vh', 
+      background: 'linear-gradient(135deg, #667eea 0%, #764ba2 50%, #f093fb 100%)',
+      backgroundSize: '400% 400%',
+      animation: 'gradientShift 15s ease infinite',
+      position: 'relative',
+      overflow: 'hidden'
+    }}>
+      {/* Animated Background Elements */}
+      <div style={{
+        position: 'absolute',
+        top: '-50%',
+        right: '-20%',
+        width: '800px',
+        height: '800px',
+        background: 'radial-gradient(circle, rgba(59, 130, 246, 0.1) 0%, transparent 70%)',
+        borderRadius: '50%',
+        animation: 'float 20s ease-in-out infinite'
+      }} />
+      <div style={{
+        position: 'absolute',
+        bottom: '-30%',
+        left: '-10%',
+        width: '600px',
+        height: '600px',
+        background: 'radial-gradient(circle, rgba(139, 92, 246, 0.1) 0%, transparent 70%)',
+        borderRadius: '50%',
+        animation: 'float 15s ease-in-out infinite reverse'
+      }} />
+
+      <div style={{ 
+        position: 'relative', 
+        zIndex: 1,
+        padding: '60px 20px',
+        fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif'
+      }}>
+        {/* Hero Section */}
+        <div style={{ maxWidth: 1400, margin: '0 auto 60px' }}>
+          <div style={{ textAlign: 'center', marginBottom: 20 }}>
+            <div style={{ 
+              display: 'inline-flex', 
+              alignItems: 'center', 
+              gap: 8, 
+              marginBottom: 16,
+              padding: '6px 16px',
+              background: 'linear-gradient(135deg, rgba(59, 130, 246, 0.2), rgba(139, 92, 246, 0.2))',
+              border: '1px solid rgba(255,255,255,0.1)',
+              borderRadius: 50,
+              backdropFilter: 'blur(10px)',
+              fontSize: 13,
+              fontWeight: 600,
+              color: '#93c5fd',
+              letterSpacing: '0.5px'
+            }}>
+              <span></span>
+              <span>FREE FOREVER</span>
+            </div>
+            <h1 style={{ 
+              color: 'white', 
+              margin: '0 0 20px 0', 
+              fontSize: 64, 
+              fontWeight: 900, 
+              letterSpacing: '-3px',
+              lineHeight: 1.1,
+              background: 'linear-gradient(135deg, #ffffff 0%, #f0abfc 50%, #ffffff 100%)',
+              WebkitBackgroundClip: 'text',
+              WebkitTextFillColor: 'transparent',
+              backgroundClip: 'text',
+              textShadow: '0 2px 40px rgba(255,255,255,0.1)',
+              animation: 'fadeIn 0.8s ease-out'
+            }}>
+              💎 Video Downloader Pro
+            </h1>
+            <p style={{ 
+              color: 'rgba(255,255,255,0.7)', 
+              margin: '0 auto', 
+              fontSize: 18, 
+              fontWeight: 400,
+              maxWidth: 600,
+              lineHeight: 1.6
+            }}>
+              Download videos & playlists from YouTube, Instagram, Twitter, TikTok and more.<br/>
+              Fast, secure, and completely free.
+            </p>
+          </div>
+        </div>
+
+        {/* Main Content */}
+        <div style={{ maxWidth: 1400, margin: '0 auto' }}>
+          <div style={{ display: 'flex', gap: 28, flexWrap: 'wrap', alignItems: 'flex-start' }}>
+            {/* Left Column - Main Form */}
+            <div style={{ flex: '1 1 550px', minWidth: 300 }}>
+              <div style={{ 
+                background: 'rgba(255, 255, 255, 0.95)', 
+                padding: 40, 
+                borderRadius: 28, 
+                boxShadow: '0 30px 60px -15px rgba(0,0,0,0.35), 0 0 0 1px rgba(255,255,255,0.5)',
+                backdropFilter: 'blur(20px)',
+                animation: 'fadeIn 0.5s ease-out',
+                border: '1px solid rgba(255,255,255,0.4)'
+              }}>
+                {/* URL Input */}
+                <div style={{ marginBottom: 24 }}>
+                  <label style={{ 
+                    display: 'block', 
+                    marginBottom: 10, 
+                    fontWeight: 600, 
+                    color: '#0f172a', 
+                    fontSize: 15,
+                    letterSpacing: '-0.2px'
+                  }}>
+                     Video or Playlist URL
+                  </label>
+                  <input
+                    type="text"
+                    value={url}
+                    onChange={(e) => setUrl(e.target.value)}
+                    placeholder="Paste video or playlist URL here..."
+                    disabled={downloading}
+                    style={{ 
+                      width: '100%', 
+                      padding: '18px 22px', 
+                      border: '2px solid #e2e8f0', 
+                      borderRadius: 16, 
+                      fontSize: 15,
+                      boxSizing: 'border-box',
+                      transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
+                      outline: 'none',
+                      fontFamily: 'inherit',
+                      color: '#1e293b',
+                      backgroundColor: '#f8fafc',
+                      fontWeight: 500
+                    }}
+                    onFocus={(e) => {
+                      e.target.style.borderColor = '#667eea'
+                      e.target.style.backgroundColor = '#ffffff'
+                      e.target.style.boxShadow = '0 0 0 4px rgba(102, 126, 234, 0.1), 0 4px 12px rgba(0,0,0,0.05)'
+                      e.target.style.transform = 'translateY(-2px)'
+                    }}
+                    onBlur={(e) => {
+                      e.target.style.borderColor = '#e2e8f0'
+                      e.target.style.backgroundColor = '#f8fafc'
+                      e.target.style.boxShadow = 'none'
+                      e.target.style.transform = 'translateY(0)'
+                    }}
+                  />
+                </div>
+
+                {/* Quality Selector */}
+                <div style={{ marginBottom: 24 }}>
+                  <label style={{ 
+                    display: 'block', 
+                    marginBottom: 10, 
+                    fontWeight: 600, 
+                    color: '#0f172a', 
+                    fontSize: 15,
+                    letterSpacing: '-0.2px'
+                  }}>
+                     Quality Settings
+                  </label>
+                  <select
+                    value={format}
+                    onChange={(e) => setFormat(e.target.value)}
+                    disabled={downloading}
+                    style={{ 
+                      width: '100%', 
+                      padding: '18px 22px', 
+                      border: '2px solid #e2e8f0', 
+                      borderRadius: 16, 
+                      fontSize: 15,
+                      boxSizing: 'border-box',
+                      cursor: 'pointer',
+                      backgroundColor: '#f8fafc',
+                      color: '#1e293b',
+                      fontFamily: 'inherit',
+                      fontWeight: 600,
+                      outline: 'none',
+                      transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
+                      appearance: 'none',
+                      backgroundImage: 'url("data:image/svg+xml,%3Csvg xmlns=\'http://www.w3.org/2000/svg\' width=\'24\' height=\'24\' viewBox=\'0 0 24 24\' fill=\'none\' stroke=\'%23667eea\' stroke-width=\'2\' stroke-linecap=\'round\' stroke-linejoin=\'round\'%3E%3Cpolyline points=\'6 9 12 15 18 9\'%3E%3C/polyline%3E%3C/svg%3E")',
+                      backgroundRepeat: 'no-repeat',
+                      backgroundPosition: 'right 12px center',
+                      backgroundSize: '20px',
+                      paddingRight: '45px'
+                    }}
+                    onFocus={(e) => {
+                      e.target.style.borderColor = '#667eea'
+                      e.target.style.backgroundColor = '#ffffff'
+                      e.target.style.boxShadow = '0 0 0 4px rgba(102, 126, 234, 0.1), 0 4px 12px rgba(0,0,0,0.05)'
+                      e.target.style.transform = 'translateY(-2px)'
+                    }}
+                    onBlur={(e) => {
+                      e.target.style.borderColor = '#e2e8f0'
+                      e.target.style.backgroundColor = '#f8fafc'
+                      e.target.style.boxShadow = 'none'
+                      e.target.style.transform = 'translateY(0)'
+                    }}
+                  >
+                    <option value="best"> Best Quality Available</option>
+                    <option value="bestvideo[height<=720]+bestaudio/best"> 720p HD</option>
+                    <option value="bestvideo[height<=1080]+bestaudio/best"> 1080p Full HD</option>
+                    <option value="bestaudio"> Audio Only (MP3)</option>
+                  </select>
+                </div>
+
+                {/* Advanced Options */}
+                <div style={{ 
+                  marginBottom: 28,
+                  padding: 20,
+                  background: 'linear-gradient(135deg, #f8fafc 0%, #f1f5f9 100%)',
+                  borderRadius: 14,
+                  border: '1px solid #e2e8f0'
+                }}>
+                  <div style={{ 
+                    fontSize: 14, 
+                    fontWeight: 600, 
+                    color: '#475569', 
+                    marginBottom: 16,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8
+                  }}>
+                    <span></span>
+                    <span>Advanced Options</span>
+                  </div>
+                </div>
+
+                {/* Download Button */}
+                <button
+                  onClick={handleDownload}
+                  disabled={downloading || !url}
+                  style={{
+                    width: '100%',
+                    padding: '20px 32px',
+                    background: downloading || !url 
+                      ? 'linear-gradient(135deg, #cbd5e1 0%, #94a3b8 100%)' 
+                      : 'linear-gradient(135deg, #667eea 0%, #764ba2 100%)',
+                    color: 'white',
+                    border: 'none',
+                    borderRadius: 16,
+                    fontSize: 17,
+                    fontWeight: 700,
+                    cursor: downloading || !url ? 'not-allowed' : 'pointer',
+                    transition: 'all 0.3s cubic-bezier(0.4, 0, 0.2, 1)',
+                    boxShadow: downloading || !url 
+                      ? 'none' 
+                      : '0 15px 35px rgba(102, 126, 234, 0.4), 0 5px 15px rgba(0,0,0,0.1)',
+                    transform: downloading || !url ? 'scale(1)' : 'scale(1)',
+                    fontFamily: 'inherit',
+                    letterSpacing: '0.5px',
+                    position: 'relative',
+                    overflow: 'hidden'
+                  }}
+                  onMouseEnter={(e) => {
+                    if (!downloading && url) {
+                      e.target.style.transform = 'translateY(-3px) scale(1.02)'
+                      e.target.style.boxShadow = '0 20px 40px rgba(102, 126, 234, 0.5), 0 10px 20px rgba(0,0,0,0.15)'
+                    }
+                  }}
+                  onMouseLeave={(e) => {
+                    e.target.style.transform = 'translateY(0) scale(1)'
+                    e.target.style.boxShadow = downloading || !url 
+                      ? 'none' 
+                      : '0 15px 35px rgba(102, 126, 234, 0.4), 0 5px 15px rgba(0,0,0,0.1)'
+                  }}
+                >
+                  {downloading ? '⬇️ DOWNLOADING...' : '🚀 START DOWNLOAD'}
+                </button>
+
+                {/* Stop Button */}
+                {downloading && (
+                  <button
+                    onClick={handleStopDownload}
+                    style={{
+                      width: '100%',
+                      padding: '14px 24px',
+                      background: 'linear-gradient(135deg, #ef4444 0%, #dc2626 100%)',
+                      color: 'white',
+                      border: 'none',
+                      borderRadius: 12,
+                      fontSize: 15,
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                      transition: 'all 0.3s ease',
+                      marginTop: 12,
+                      boxShadow: '0 8px 20px rgba(239, 68, 68, 0.3)'
+                    }}
+                  >
+                    🛑 STOP DOWNLOAD
+                  </button>
+                )}
+
+                {/* Progress Bar */}
+                {downloading && (
+                  <div style={{ marginTop: 24 }}>
+                    <div style={{ 
+                      display: 'flex', 
+                      justifyContent: 'space-between', 
+                      alignItems: 'center',
+                      marginBottom: 12
+                    }}>
+                      <span style={{ fontSize: 14, fontWeight: 600, color: '#475569' }}>
+                        {playlistInfo ? '📦 Downloading Playlist...' : 'Downloading...'}
+                      </span>
+                      <span style={{ 
+                        fontSize: 16, 
+                        fontWeight: 800, 
+                        color: '#3b82f6',
+                        background: 'rgba(59, 130, 246, 0.1)',
+                        padding: '6px 14px',
+                        borderRadius: 20
+                      }}>
+                        {progress}%
+                      </span>
+                    </div>
+                    <div style={{ 
+                      width: '100%', 
+                      height: 12, 
+                      backgroundColor: '#e2e8f0', 
+                      borderRadius: 12, 
+                      overflow: 'hidden',
+                      boxShadow: 'inset 0 2px 4px rgba(0,0,0,0.06)'
+                    }}>
+                      <div style={{ 
+                        width: `${progress}%`, 
+                        height: '100%', 
+                        background: 'linear-gradient(90deg, #3b82f6 0%, #8b5cf6 100%)', 
+                        transition: 'width 0.3s ease',
+                        boxShadow: '0 0 15px rgba(59, 130, 246, 0.6)',
+                        position: 'relative',
+                        overflow: 'hidden'
+                      }}>
+                        <div style={{
+                          position: 'absolute',
+                          top: 0,
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          background: 'linear-gradient(90deg, transparent, rgba(255,255,255,0.3), transparent)',
+                          animation: 'shimmer 2s infinite'
+                        }} />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Error Message */}
+                {error && (
+                  <div style={{ 
+                    marginTop: 24, 
+                    padding: 18, 
+                    background: 'linear-gradient(135deg, #fee2e2 0%, #fecaca 100%)', 
+                    border: '2px solid #fca5a5', 
+                    borderRadius: 14, 
+                    color: '#991b1b',
+                    fontSize: 14,
+                    fontWeight: 500,
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 12
+                  }}>
+                    <span style={{ fontSize: 24 }}></span>
+                    <span>{error}</span>
+                  </div>
+                )}
+
+                {/* Download Logs */}
+                {showLogs && downloadLogs.length > 0 && (
+                  <div style={{ marginTop: 24 }}>
+                    <div style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      marginBottom: 12
+                    }}>
+                      <h4 style={{
+                        margin: 0,
+                        fontSize: 14,
+                        fontWeight: 700,
+                        color: '#0f172a',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 8
+                      }}>
+                        <span></span>
+                        Download Logs
+                      </h4>
+                      <button
+                        onClick={() => setShowLogs(false)}
+                        style={{
+                          background: 'transparent',
+                          border: 'none',
+                          color: '#64748b',
+                          cursor: 'pointer',
+                          fontSize: 12,
+                          fontWeight: 600
+                        }}
+                      >
+                        Hide
+                      </button>
+                    </div>
+                    <div style={{
+                      background: '#0f172a',
+                      borderRadius: 12,
+                      padding: 16,
+                      maxHeight: 300,
+                      overflowY: 'auto',
+                      fontFamily: 'monospace',
+                      fontSize: 12,
+                      lineHeight: 1.6,
+                      color: '#e2e8f0',
+                      boxShadow: 'inset 0 2px 8px rgba(0,0,0,0.3)'
+                    }}>
+                      {downloadLogs.map((log, index) => (
+                        <div key={index} style={{ marginBottom: 4 }}>
+                          {log}
+                        </div>
+                      ))}
+                      <div ref={logsEndRef} />
+                    </div>
+                  </div>
+                )}
+
+                {/* Features List */}
+                <div style={{ 
+                  marginTop: 32, 
+                  paddingTop: 28,
+                  borderTop: '2px solid #e2e8f0'
+                }}>
+                  <div style={{ 
+                    display: 'grid', 
+                    gridTemplateColumns: '1fr 1fr', 
+                    gap: 16 
+                  }}>
+                    {[
+                      { icon: '', text: 'Lightning Fast' },
+                      { icon: '', text: 'Secure & Private' },
+                      { icon: '', text: 'All Platforms' },
+                      { icon: '', text: 'HD Quality' }
+                    ].map((feature, i) => (
+                      <div key={i} style={{ 
+                        display: 'flex', 
+                        alignItems: 'center', 
+                        gap: 10,
+                        fontSize: 13,
+                        fontWeight: 600,
+                        color: '#64748b'
+                      }}>
+                        <span style={{ fontSize: 20 }}>{feature.icon}</span>
+                        <span>{feature.text}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {/* Right Column - Preview or Playlist */}
+            {(loadingPreview || preview || loadingPlaylist || playlistInfo) && (
+              <div style={{ 
+                flex: '0 1 380px', 
+                minWidth: 320,
+                position: 'sticky',
+                top: 20
+              }}>
+                <div style={{ 
+                  background: 'rgba(255, 255, 255, 0.98)', 
+                  padding: 28, 
+                  borderRadius: 24, 
+                  boxShadow: '0 25px 50px -12px rgba(0,0,0,0.25)',
+                  border: '1px solid rgba(255,255,255,0.3)',
+                  maxHeight: 'calc(100vh - 40px)',
+                  overflowY: 'auto'
+                }}>
+                  <div style={{ 
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 12,
+                    marginBottom: 24
+                  }}>
+                    <span style={{ fontSize: 24 }}>{playlistInfo ? '' : ''}</span>
+                    <h3 style={{ 
+                      margin: 0, 
+                      fontSize: 20, 
+                      fontWeight: 700,
+                      color: '#0f172a',
+                      letterSpacing: '-0.5px'
+                    }}>
+                      {playlistInfo ? 'Playlist' : 'Video Preview'}
+                    </h3>
+                  </div>
+
+                  {loadingPreview || loadingPlaylist ? (
+                    <>
+                      <div style={{ 
+                        position: 'relative',
+                        marginBottom: 20,
+                        borderRadius: 16,
+                        overflow: 'hidden',
+                        height: 200,
+                        background: 'linear-gradient(90deg, #f0f0f0 25%, #e0e0e0 50%, #f0f0f0 75%)',
+                        backgroundSize: '200% 100%',
+                        animation: 'shimmer 1.5s infinite'
+                      }} />
+                      <div style={{ 
+                        height: 60,
+                        marginBottom: 16,
+                        borderRadius: 10,
+                        background: 'linear-gradient(90deg, #f0f0f0 25%, #e0e0e0 50%, #f0f0f0 75%)',
+                        backgroundSize: '200% 100%',
+                        animation: 'shimmer 1.5s infinite'
+                      }} />
+                      <div style={{ 
+                        height: 36,
+                        width: 140,
+                        borderRadius: 10,
+                        background: 'linear-gradient(90deg, #f0f0f0 25%, #e0e0e0 50%, #f0f0f0 75%)',
+                        backgroundSize: '200% 100%',
+                        animation: 'shimmer 1.5s infinite'
+                      }} />
+                    </>
+                  ) : playlistInfo ? (
+                    <>
+                      {/* Playlist Header */}
+                      <div style={{
+                        padding: 24,
+                        background: 'linear-gradient(135deg, rgba(102, 126, 234, 0.15) 0%, rgba(118, 75, 162, 0.15) 100%)',
+                        borderRadius: 20,
+                        marginBottom: 24,
+                        border: '2px solid rgba(102, 126, 234, 0.2)',
+                        backdropFilter: 'blur(10px)'
+                      }}>
+                        <h4 style={{ 
+                          fontSize: 16, 
+                          fontWeight: 700, 
+                          color: '#1e40af', 
+                          margin: '0 0 8px 0',
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 8
+                        }}>
+                          <span></span>
+                          <span>{playlistInfo.title}</span>
+                        </h4>
+                        <p style={{
+                          fontSize: 13,
+                          color: '#1e40af',
+                          margin: '0 0 6px 0',
+                          fontWeight: 500
+                        }}>
+                           {playlistInfo.uploader}
+                        </p>
+                        <p style={{
+                          fontSize: 14,
+                          color: '#1e40af',
+                          margin: 0,
+                          fontWeight: 700
+                        }}>
+                           {playlistInfo.totalVideos} videos
+                        </p>
+                      </div>
+
+                      {/* Download All Button */}
+                      <button
+                        onClick={handleDownload}
+                        disabled={downloading}
+                        style={{
+                          width: '100%',
+                          padding: '14px 24px',
+                          background: downloading 
+                            ? 'linear-gradient(135deg, #94a3b8 0%, #64748b 100%)'
+                            : 'linear-gradient(135deg, #3b82f6 0%, #2563eb 100%)',
+                          color: 'white',
+                          border: 'none',
+                          borderRadius: 12,
+                          fontSize: 15,
+                          fontWeight: 700,
+                          cursor: downloading ? 'not-allowed' : 'pointer',
+                          transition: 'all 0.3s ease',
+                          marginBottom: 20,
+                          boxShadow: '0 4px 12px rgba(59, 130, 246, 0.3)'
+                        }}
+                      >
+                        {downloading ? ` Downloading Playlist... ${progress}%` : ' Download All Videos'}
+                      </button>
+
+                      {/* Video List */}
+                      <div style={{ 
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 12
+                      }}>
+                        {playlistInfo.videos.map((video, index) => (
+                          <div key={video.id} style={{
+                            background: '#f8fafc',
+                            borderRadius: 12,
+                            padding: 12,
+                            border: '1px solid #e2e8f0',
+                            transition: 'all 0.2s ease',
+                            cursor: 'pointer'
+                          }}
+                          onMouseEnter={(e) => {
+                            e.currentTarget.style.background = '#f1f5f9'
+                            e.currentTarget.style.borderColor = '#cbd5e1'
+                          }}
+                          onMouseLeave={(e) => {
+                            e.currentTarget.style.background = '#f8fafc'
+                            e.currentTarget.style.borderColor = '#e2e8f0'
+                          }}>
+                            <div style={{ display: 'flex', gap: 12 }}>
+                              {/* Thumbnail */}
+                              <div style={{
+                                position: 'relative',
+                                flex: '0 0 120px',
+                                height: 68,
+                                borderRadius: 8,
+                                overflow: 'hidden',
+                                background: '#e2e8f0'
+                              }}>
+                                {video.thumbnail ? (
+                                  <img 
+                                    src={video.thumbnail} 
+                                    alt={video.title}
+                                    style={{
+                                      width: '100%',
+                                      height: '100%',
+                                      objectFit: 'cover'
+                                    }}
+                                  />
+                                ) : (
+                                  <div style={{
+                                    width: '100%',
+                                    height: '100%',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    fontSize: 24,
+                                    color: '#94a3b8'
+                                  }}>
+                                    
+                                  </div>
+                                )}
+                                {video.duration && (
+                                  <div style={{
+                                    position: 'absolute',
+                                    bottom: 4,
+                                    right: 4,
+                                    background: 'rgba(0,0,0,0.85)',
+                                    color: 'white',
+                                    padding: '2px 6px',
+                                    borderRadius: 4,
+                                    fontSize: 10,
+                                    fontWeight: 700
+                                  }}>
+                                    {video.duration}
+                                  </div>
+                                )}
+                              </div>
+
+                              {/* Video Info */}
+                              <div style={{ flex: 1, minWidth: 0 }}>
+                                <div style={{
+                                  fontSize: 12,
+                                  fontWeight: 600,
+                                  color: '#0f172a',
+                                  marginBottom: 4,
+                                  display: '-webkit-box',
+                                  WebkitLineClamp: 2,
+                                  WebkitBoxOrient: 'vertical',
+                                  overflow: 'hidden',
+                                  lineHeight: 1.3
+                                }}>
+                                  {index + 1}. {video.title}
+                                </div>
+                                
+                                {/* Video duration info */}
+                                {video.durationSeconds && (
+                                  <div style={{
+                                    fontSize: 11,
+                                    color: '#64748b',
+                                    marginTop: 4
+                                  }}>
+                                    ⏱️ {video.duration}
+                                  </div>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </>
+                  ) : preview ? (
+                    <>
+                      {preview.thumbnail ? (
+                        <div style={{ 
+                          position: 'relative',
+                          marginBottom: 20,
+                          borderRadius: 16,
+                          overflow: 'hidden',
+                          boxShadow: '0 10px 25px rgba(0,0,0,0.1)',
+                          backgroundColor: '#f1f5f9'
+                        }}>
+                          <img 
+                            src={preview.thumbnail} 
+                            alt="Video thumbnail"
+                            crossOrigin="anonymous"
+                            referrerPolicy="no-referrer"
+                            loading="lazy"
+                            style={{ 
+                              width: '100%',
+                              display: 'block',
+                              transition: 'opacity 0.3s ease',
+                              minHeight: '200px',
+                              objectFit: 'cover',
+                              backgroundColor: '#f1f5f9'
+                            }}
+                            onLoad={(e) => {
+                              e.target.style.opacity = '1'
+                              console.log('✅ Thumbnail loaded successfully')
+                            }}
+                            onError={(e) => {
+                              console.error('❌ Thumbnail failed to load:', preview.thumbnail)
+                              e.target.style.display = 'none'
+                              e.target.parentElement.innerHTML = `
+                                <div style="
+                                  width: 100%;
+                                  height: 200px;
+                                  display: flex;
+                                  align-items: center;
+                                  justify-content: center;
+                                  background: linear-gradient(135deg, #e2e8f0 0%, #cbd5e1 100%);
+                                  color: #64748b;
+                                  font-size: 56px;
+                                ">
+                                  ${getPlatformIcon(preview.platform)}
+                                </div>
+                              `
+                            }}
+                          />
+                          {preview.duration && (
+                            <div style={{
+                              position: 'absolute',
+                              bottom: 12,
+                              right: 12,
+                              background: 'rgba(0,0,0,0.85)',
+                              color: 'white',
+                              padding: '6px 12px',
+                              borderRadius: 8,
+                              fontSize: 13,
+                              fontWeight: 700,
+                              backdropFilter: 'blur(10px)'
+                            }}>
+                              {preview.duration}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div style={{ 
+                          marginBottom: 20,
+                          borderRadius: 16,
+                          overflow: 'hidden',
+                          height: 200,
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                          background: 'linear-gradient(135deg, #e2e8f0 0%, #cbd5e1 100%)',
+                          boxShadow: '0 10px 25px rgba(0,0,0,0.1)',
+                          color: '#64748b',
+                          fontSize: 56
+                        }}>
+                          
+                        </div>
+                      )}
+
+                      <h4 style={{ 
+                        fontSize: 16, 
+                        fontWeight: 700, 
+                        color: '#0f172a', 
+                        margin: '0 0 14px 0',
+                        lineHeight: 1.4,
+                        display: '-webkit-box',
+                        WebkitLineClamp: 2,
+                        WebkitBoxOrient: 'vertical',
+                        overflow: 'hidden'
+                      }}>
+                        {preview.title}
+                      </h4>
+
+                      {preview.uploader && (
+                        <p style={{
+                          fontSize: 14,
+                          color: '#64748b',
+                          margin: '0 0 12px 0',
+                          fontWeight: 500,
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 6
+                        }}>
+                          <span></span>
+                          <span>{preview.uploader}</span>
+                        </p>
+                      )}
+
+                      <div style={{ 
+                        display: 'flex',
+                        flexWrap: 'wrap',
+                        gap: 10,
+                        marginTop: 16
+                      }}>
+                        <div style={{ 
+                          display: 'inline-flex',
+                          alignItems: 'center',
+                          gap: 8,
+                          padding: '8px 14px',
+                          background: 'linear-gradient(135deg, #dbeafe 0%, #bfdbfe 100%)',
+                          borderRadius: 10,
+                          fontSize: 13,
+                          fontWeight: 700,
+                          color: '#1e40af'
+                        }}>
+                          <span>{getPlatformIcon(preview.platform)}</span>
+                          <span style={{ textTransform: 'capitalize' }}>{preview.platform}</span>
+                        </div>
+                        
+                        {preview.viewCount && (
+                          <div style={{ 
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            padding: '8px 14px',
+                            background: 'linear-gradient(135deg, #f1f5f9 0%, #e2e8f0 100%)',
+                            borderRadius: 10,
+                            fontSize: 13,
+                            fontWeight: 700,
+                            color: '#475569'
+                          }}>
+                            <span></span>
+                            <span>{formatViews(preview.viewCount)}</span>
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  ) : null}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <style>{`
+        @keyframes shimmer {
+          0% { background-position: -200% 0; }
+          100% { background-position: 200% 0; }
+        }
+        @keyframes float {
+          0%, 100% { transform: translate(0, 0) rotate(0deg); }
+          33% { transform: translate(30px, -50px) rotate(120deg); }
+          66% { transform: translate(-20px, 20px) rotate(240deg); }
+        }
+      `}</style>
+    </div>
+  )
+}
